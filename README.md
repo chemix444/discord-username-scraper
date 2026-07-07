@@ -10,7 +10,9 @@ A tool that **randomly generates** Discord usernames of any length (2–32 chara
   - Wordlist-based (smart + suffixes)
   - Patterned (e.g. `word123`, `word.word`, `word_word`)
 - **Token authentication** — use one or more Discord tokens for far higher rate limits
+- **Interactive menu _or_ headless CLI** — full argparse flags for automation/cron
 - **Concurrent checking** with `ThreadPoolExecutor` (per-thread throttling)
+- **Connection pooling** — one keep-alive `requests.Session` per worker thread
 - **Rate limit handling** — automatic retries, jitter, and per-token cooldowns
 - **Proxy support** (rotating)
 - **User-Agent rotation**
@@ -65,6 +67,30 @@ The tool launches an **interactive menu**:
 6. Settings / Config (including token setup)
 7. View last stats
 0. Exit
+
+## 🖥️ Command-line (headless) usage
+
+Pass any action flag and the tool runs once without prompts — ideal for cron,
+CI, or scripting. With no arguments it falls back to the interactive menu.
+
+```bash
+# Generate and check 500 random usernames, 8 threads
+python main.py --count 500 --strategy random --min-len 3 --max-len 6 --threads 8
+
+# Check specific usernames
+python main.py --check coolname anotherone third_name
+
+# Check a file (one username per line) and export JSON
+python main.py --input usernames.txt --export json
+
+# Use a token from the CLI (implies --use-token) with low delays
+python main.py --count 1000 --token "YOUR_TOKEN" --min-delay 0.1 --max-delay 0.3
+
+# Fully non-interactive run using config defaults
+python main.py --yes
+```
+
+Run `python main.py --help` for the full flag list.
 
 ## 🔑 Token Authentication (higher rate limits)
 
@@ -147,6 +173,18 @@ All results are saved in the `results/` folder:
 - With tokens you can raise threads and lower delays, but be considerate
 - Use **residential proxies** for best success on the unauthenticated endpoint
 - Respect Discord's Terms of Service
+
+## 🧪 Development & Tests
+
+The test suite is fully offline (all network calls are mocked, so nothing hits
+Discord):
+
+```bash
+pip install -r requirements-dev.txt
+pytest -q
+```
+
+CI runs the same tests on every push and pull request via GitHub Actions.
 
 ## 📜 License
 

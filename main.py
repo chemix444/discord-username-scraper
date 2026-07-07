@@ -34,6 +34,7 @@ import json
 import re
 import csv
 import logging
+import argparse
 import threading
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -101,6 +102,18 @@ ua = UserAgent(fallback="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/5
 # token pool are touched from worker threads, so they need their own locks.
 stats_lock = threading.Lock()
 file_lock = threading.Lock()
+
+# One requests.Session per worker thread. Reusing a session keeps the
+# underlying TCP/TLS connection alive across requests (HTTP keep-alive) instead
+# of paying a fresh handshake per username, which is a big speed-up at scale.
+_thread_local = threading.local()
+
+def get_session() -> "requests.Session":
+    session = getattr(_thread_local, "session", None)
+    if session is None:
+        session = requests.Session()
+        _thread_local.session = session
+    return session
 
 # Stats
 stats = {
@@ -193,7 +206,7 @@ def setup_logging():
 logger = setup_logging()
 
 # ---------------- CONFIG LOADING ----------------
-def load_config() -> Dict[str, Any]:
+def load_config(config_path: Optional[str] = None) -> Dict[str, Any]:
     global config
     default_config = {
         "threads": 5,
@@ -226,12 +239,16 @@ def load_config() -> Dict[str, Any]:
         "validate_tokens": True,     # verify tokens against /users/@me on startup
     }
 
+    global CONFIG_FILE
+    if config_path:
+        CONFIG_FILE = Path(config_path).expanduser().resolve()
+
     if CONFIG_FILE.exists():
         try:
             with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                 loaded = yaml.safe_load(f) or {}
             config = {**default_config, **loaded}
-            logger.info("Loaded config from config.yml")
+            logger.info(f"Loaded config from {CONFIG_FILE.name}")
         except Exception as e:
             logger.warning(f"Failed to load config: {e}. Using defaults.")
             config = default_config
@@ -342,7 +359,7 @@ def load_tokens():
 def validate_token(token: str) -> Optional[Dict[str, Any]]:
     """Return the account payload if the token is valid, else None."""
     try:
-        resp = requests.get(ME_ENDPOINT, headers=get_headers(token), proxies=get_proxy(), timeout=12)
+        resp = get_session().get(ME_ENDPOINT, headers=get_headers(token), proxies=get_proxy(), timeout=12)
         if resp.status_code == 200:
             return resp.json()
         if resp.status_code == 401:
@@ -581,7 +598,7 @@ def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
     payload = {"username": username}
 
     try:
-        resp = requests.post(
+        resp = get_session().post(
             endpoint,
             json=payload,
             headers=headers,
@@ -826,6 +843,20 @@ def check_batch(usernames: List[str], max_workers: int = 5) -> List[Dict[str, An
     return results
 
 # ---------------- STATS & DISPLAY ----------------
+def reset_stats():
+    """Zero the counters and stamp the start time for a fresh run."""
+    with stats_lock:
+        stats.update({
+            "total_checked": 0,
+            "available": 0,
+            "taken": 0,
+            "invalid": 0,
+            "errors": 0,
+            "rate_limits": 0,
+            "start_time": datetime.now(),
+            "end_time": None,
+        })
+
 def print_stats(results: List[Dict[str, Any]] = None):
     stats["end_time"] = datetime.now()
 
@@ -944,13 +975,7 @@ def interactive_menu():
         console.print("[red]No usernames to check.[/red]")
         return True
 
-    stats["start_time"] = datetime.now()
-    stats["total_checked"] = 0
-    stats["available"] = 0
-    stats["taken"] = 0
-    stats["invalid"] = 0
-    stats["errors"] = 0
-    stats["rate_limits"] = 0
+    reset_stats()
 
     console.rule(f"[bold]Checking {len(usernames)} usernames[/bold]")
 
@@ -1056,9 +1081,150 @@ def show_last_stats():
             console.print(f"[green]Total available ever found: {len(avail)}[/green]")
             console.print(", ".join(avail[-5:]))
 
+# ---------------- CLI (non-interactive) ----------------
+def build_arg_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(
+        prog="discord-username-scraper",
+        description="Generate and check Discord username availability. "
+                    "Run with no arguments for the interactive menu, or pass "
+                    "flags below to run headless (great for automation/cron).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter,
+    )
+    # What to check
+    src = p.add_argument_group("what to check")
+    src.add_argument("--count", type=int, help="generate and check this many usernames")
+    src.add_argument("--strategy", choices=["random", "wordlist", "patterned"],
+                     default="random", help="generation strategy")
+    src.add_argument("--min-len", type=int, help="minimum generated length")
+    src.add_argument("--max-len", type=int, help="maximum generated length")
+    src.add_argument("--check", nargs="+", metavar="USERNAME",
+                     help="check these specific usernames instead of generating")
+    src.add_argument("--input", metavar="FILE",
+                     help="check usernames listed one-per-line in FILE")
+
+    # How to check
+    how = p.add_argument_group("how to check")
+    how.add_argument("--threads", type=int, help="number of concurrent workers")
+    how.add_argument("--min-delay", type=float, help="minimum per-worker delay (seconds)")
+    how.add_argument("--max-delay", type=float, help="maximum per-worker delay (seconds)")
+    how.add_argument("--proxies", action="store_true", help="enable proxy rotation (proxies.txt)")
+
+    # Token auth
+    tok = p.add_argument_group("token authentication")
+    tok.add_argument("--use-token", action="store_true",
+                     help="use authenticated endpoint (needs a token)")
+    tok.add_argument("--token", metavar="TOKEN",
+                     help="a Discord token (implies --use-token)")
+    tok.add_argument("--tokens-file", metavar="FILE", help="path to a token list file")
+    tok.add_argument("--no-validate-tokens", action="store_true",
+                     help="skip validating tokens on startup")
+
+    # Output
+    out = p.add_argument_group("output")
+    out.add_argument("--export", choices=["txt", "csv", "json", "none"],
+                     help="also export results in this format")
+    out.add_argument("--webhook", metavar="URL", help="Discord webhook for available hits")
+    out.add_argument("--config", metavar="FILE", help="path to a config file")
+    out.add_argument("-q", "--quiet", action="store_true", help="reduce log verbosity")
+    out.add_argument("-y", "--yes", action="store_true",
+                     help="run non-interactively using config/flag defaults")
+    return p
+
+def apply_cli_overrides(args: argparse.Namespace):
+    """Fold provided CLI flags into the live config (only when set)."""
+    if args.threads is not None:
+        config["threads"] = args.threads
+    if args.min_delay is not None:
+        config["min_delay"] = args.min_delay
+    if args.max_delay is not None:
+        config["max_delay"] = args.max_delay
+    if args.min_len is not None:
+        config["default_min_length"] = args.min_len
+    if args.max_len is not None:
+        config["default_max_length"] = args.max_len
+    if args.proxies:
+        config["use_proxies"] = True
+    if args.webhook is not None:
+        config["webhook_url"] = args.webhook
+    if args.tokens_file is not None:
+        config["tokens_path"] = args.tokens_file
+    if args.no_validate_tokens:
+        config["validate_tokens"] = False
+    if args.token:
+        config["token"] = args.token
+        config["use_token"] = True
+    if args.use_token:
+        config["use_token"] = True
+
+def is_headless(args: argparse.Namespace) -> bool:
+    return bool(args.check or args.input or args.count is not None or args.yes)
+
+def build_username_list(args: argparse.Namespace) -> List[str]:
+    """Assemble the usernames to check for a headless run."""
+    if args.check:
+        cleaned = []
+        for u in args.check:
+            u = u.strip().lower()
+            if not u:
+                continue
+            if config.get("validate_usernames") and not is_valid_username(u):
+                logger.warning(f"Skipping invalid username: {u}")
+                continue
+            if u not in known_usernames:
+                cleaned.append(u)
+        return cleaned
+
+    if args.input:
+        path = Path(args.input).expanduser()
+        if not path.exists():
+            logger.error(f"Input file not found: {path}")
+            return []
+        with open(path, "r", encoding="utf-8") as f:
+            names = [line.strip().lower() for line in f
+                     if line.strip() and not line.strip().startswith("#")]
+        return [u for u in names if u not in known_usernames]
+
+    # Otherwise generate.
+    count = args.count if args.count is not None else config.get("default_count", 100)
+    min_len = config.get("default_min_length", 3)
+    max_len = config.get("default_max_length", 6)
+    strategy = args.strategy
+    if strategy == "wordlist" and not wordlist:
+        logger.warning("Wordlist empty; falling back to random generation.")
+        strategy = "random"
+    return generate_usernames(count, min_len, max_len, strategy)
+
+def run_headless(args: argparse.Namespace) -> int:
+    """Run a single check batch without any prompts. Returns an exit code."""
+    threads = args.threads if args.threads is not None else config.get("threads", 5)
+    usernames = build_username_list(args)
+
+    if not usernames:
+        console.print("[red]No usernames to check.[/red]")
+        return 1
+
+    console.rule(f"[bold]Checking {len(usernames)} usernames[/bold]")
+    reset_stats()
+    results = check_batch(usernames, max_workers=threads)
+    print_stats(results)
+
+    fmt = args.export
+    if fmt and fmt != "none":
+        export_results(results, fmt)
+
+    save_stats()
+    console.print("[green]Done! Results saved to results/ folder.[/green]")
+    return 0
+
 # ---------------- MAIN ENTRY ----------------
-def main():
-    load_config()
+def main(argv: Optional[List[str]] = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+
+    if args.quiet:
+        logging.getLogger("discord-scraper").setLevel(logging.WARNING)
+
+    load_config(args.config)
+    apply_cli_overrides(args)
     load_proxies()
     load_wordlist()
     load_known()
@@ -1085,6 +1251,15 @@ def main():
         border_style="bright_blue"
     ))
 
+    # Headless / automation mode: do the work and exit, no prompts.
+    if is_headless(args):
+        try:
+            return run_headless(args)
+        except KeyboardInterrupt:
+            console.print("\n[yellow]Interrupted by user. Saving progress...[/yellow]")
+            save_stats()
+            return 130
+
     # Ensure sample usernames.txt
     if not (BASE_DIR / "usernames.txt").exists():
         with open(BASE_DIR / "usernames.txt", "w") as f:
@@ -1106,6 +1281,7 @@ def main():
                 break
 
     console.print("[bold green]Session ended. Check results/ directory.[/bold green]")
+    return 0
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())
