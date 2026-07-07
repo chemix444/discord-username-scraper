@@ -33,6 +33,18 @@ rotate_user_agents: true
 resume_checks: true
 validate_usernames: true
 
+# Token Authentication (higher rate limits)
+# When enabled, checks go through Discord's authenticated availability
+# endpoint instead of the public one, which has far higher rate limits.
+# Provide tokens via ANY of: the `token` field below, one-per-line in
+# tokens.txt, or the DISCORD_TOKEN env var (comma-separated for several).
+# Rotating multiple tokens spreads load across accounts for even more headroom.
+# WARNING: a token is a full account credential. Never share or commit it.
+use_token: false
+token: ""                     # single token (leave blank to use tokens.txt / env)
+tokens_path: "tokens.txt"     # file with one token per line
+validate_tokens: true         # verify each token against the API on startup
+
 # Experimental
 use_wordlist: false
 wordlist_path: "wordlist.txt"

@@ -37,13 +37,18 @@ scraper.log
 results/
 *.log
 
+# Runtime-generated bulk input list (auto-created on first run)
+usernames.txt
+
 # OS
 .DS_Store
 Thumbs.db
 
 # Secrets (never commit tokens)
 *.env
+.env
 config.local.yml
+tokens.txt
 
 # Temp
 *.tmp

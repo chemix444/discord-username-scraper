@@ -1,0 +1,14 @@
+# Discord token list (one per line) — used when use_token is enabled in config.yml.
+#
+# Copy this file to `tokens.txt` and add your token(s). Rotating multiple
+# tokens spreads requests across accounts, so each account's rate limit is
+# hit far less often.
+#
+# Lines starting with '#' are ignored.
+#
+# WARNING: A Discord token is a full account credential. Anyone with it can
+# control the account. Never share, screenshot, or commit real tokens.
+# `tokens.txt` is already listed in .gitignore.
+#
+# Example (fake, non-working):
+# MTA1OTgwNzI2MjM4NzY1NDMyMQ.GaBcDe.ThisIsNotARealTokenReplaceItWith0urs

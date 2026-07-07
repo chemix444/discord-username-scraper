@@ -34,6 +34,7 @@ import json
 import re
 import csv
 import logging
+import threading
 from datetime import datetime
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from typing import List, Dict, Optional, Tuple, Any
@@ -50,6 +51,12 @@ from rich import print as rprint
 from rich.logging import RichHandler
 from fake_useragent import UserAgent
 
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:  # python-dotenv is optional; env vars still work without it
+    pass
+
 # ---------------- CONFIG & GLOBALS ----------------
 console = Console()
 BASE_DIR = Path(__file__).parent.resolve()
@@ -59,14 +66,23 @@ RESULTS_DIR.mkdir(exist_ok=True)
 CONFIG_FILE = BASE_DIR / "config.yml"
 PROXIES_FILE = BASE_DIR / "proxies.txt"
 WORDLIST_FILE = BASE_DIR / "wordlist.txt"
+TOKENS_FILE = BASE_DIR / "tokens.txt"
 KNOWN_FILE = RESULTS_DIR / "known.txt"
 AVAILABLE_FILE = RESULTS_DIR / "available_usernames.txt"
 TAKEN_FILE = RESULTS_DIR / "taken_usernames.txt"
 STATS_FILE = RESULTS_DIR / "stats.json"
 LOG_FILE = BASE_DIR / "scraper.log"
 
-# Discord endpoint
-DISCORD_ENDPOINT = "https://discord.com/api/v9/unique-username/username-attempt-unauthed"
+# Discord endpoints for the pomelo (unique username) availability check.
+# The unauthed endpoint is rate limited per-IP and very aggressively.
+# The authed endpoint checks against per-account limits, so supplying a
+# user token (or rotating a pool of tokens) gives far more headroom.
+UNAUTHED_ENDPOINT = "https://discord.com/api/v9/unique-username/username-attempt-unauthed"
+AUTHED_ENDPOINT = "https://discord.com/api/v9/users/@me/pomelo-attempt"
+ME_ENDPOINT = "https://discord.com/api/v9/users/@me"
+
+# Kept for backwards compatibility with older references.
+DISCORD_ENDPOINT = UNAUTHED_ENDPOINT
 
 # Discord username rules (2023+ pomelo system)
 USERNAME_MIN = 2
@@ -80,6 +96,12 @@ wordlist: List[str] = []
 known_usernames: set = set()
 ua = UserAgent(fallback="Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36")
 
+# Concurrency guards. Result files and the stats dict are touched from the
+# progress-collection loop (main thread) while transient counters and the
+# token pool are touched from worker threads, so they need their own locks.
+stats_lock = threading.Lock()
+file_lock = threading.Lock()
+
 # Stats
 stats = {
     "total_checked": 0,
@@ -91,6 +113,70 @@ stats = {
     "start_time": None,
     "end_time": None,
 }
+
+
+class TokenPool:
+    """Thread-safe rotating pool of Discord user tokens.
+
+    Rotating tokens spreads requests across multiple accounts so each account's
+    per-route rate limit is hit far less often. When a token is rate limited we
+    put it on a short cooldown and hand out a different one; when a token turns
+    out to be invalid (401) we drop it from rotation entirely.
+    """
+
+    def __init__(self, tokens: Optional[List[str]] = None):
+        self._lock = threading.Lock()
+        self._tokens: List[str] = []
+        self._cooldown: Dict[str, float] = {}
+        self._index = 0
+        for t in tokens or []:
+            self.add(t)
+
+    def add(self, token: str):
+        token = (token or "").strip()
+        if token and token not in self._tokens:
+            self._tokens.append(token)
+
+    @property
+    def tokens(self) -> List[str]:
+        with self._lock:
+            return list(self._tokens)
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._tokens)
+
+    def get(self) -> Optional[str]:
+        """Return the next available (non-cooling) token, round-robin.
+
+        If every token is cooling down, return the one whose cooldown expires
+        soonest so the caller can wait on it rather than failing outright.
+        """
+        with self._lock:
+            n = len(self._tokens)
+            if n == 0:
+                return None
+            now = time.time()
+            for _ in range(n):
+                token = self._tokens[self._index % n]
+                self._index += 1
+                if self._cooldown.get(token, 0.0) <= now:
+                    return token
+            return min(self._tokens, key=lambda t: self._cooldown.get(t, 0.0))
+
+    def cooldown(self, token: str, seconds: float):
+        with self._lock:
+            if token in self._tokens:
+                self._cooldown[token] = time.time() + max(0.0, seconds)
+
+    def invalidate(self, token: str):
+        with self._lock:
+            if token in self._tokens:
+                self._tokens.remove(token)
+            self._cooldown.pop(token, None)
+
+
+token_pool = TokenPool()
 
 # ---------------- LOGGING ----------------
 def setup_logging():
@@ -133,6 +219,11 @@ def load_config() -> Dict[str, Any]:
         "validate_usernames": True,
         "use_wordlist": False,
         "wordlist_path": "wordlist.txt",
+        # Token authentication (for much higher rate limits)
+        "use_token": False,          # master switch for authenticated checks
+        "token": "",                 # single token (env DISCORD_TOKEN also works)
+        "tokens_path": "tokens.txt", # optional file with one token per line
+        "validate_tokens": True,     # verify tokens against /users/@me on startup
     }
 
     if CONFIG_FILE.exists():
@@ -185,7 +276,7 @@ def get_proxy() -> Optional[Dict[str, str]]:
     proxy = random.choice(proxies)
     return {"http": proxy, "https": proxy}
 
-def get_headers() -> Dict[str, str]:
+def get_headers(token: Optional[str] = None) -> Dict[str, str]:
     headers = {
         "Content-Type": "application/json",
         "Accept": "application/json",
@@ -195,7 +286,98 @@ def get_headers() -> Dict[str, str]:
         "Accept-Language": "en-US,en;q=0.9",
         "X-Super-Properties": "eyJvcyI6IldpbmRvd3MiLCJicm93c2VyIjoiQ2hyb21lIiwiZGV2aWNlIjoiIiwic3lzdGVtX2xvY2FsZSI6ImVuLVVTIiwiYnJvd3Nlcl91c2VyX2FnZW50IjoiTW96aWxsYS81LjAgKFdpbmRvd3MgTlQgMTAuMDsgV2luNjQ7IHg2NCkgQXBwbGVXZWJLaXQvNTM3LjM2IChLSFRNTCwgbGlrZSBHZWNrbykgQ2hyb21lLzEyNC4wLjAuMCBTYWZhcmkvNTM3LjM2IiwiYnJvd3Nlcl92ZXJzaW9uIjoiMTI0LjAuMC4wIiwib3NfdmVyc2lvbiI6IjEwIiwicmVmZXJyZXIiOiIiLCJyZWZlcnJpbmdfZG9tYWluIjoiIiwicmVmZXJyZXJfY3VycmVudCI6IiIsInJlZmVycmluZ19kb21haW5fY3VycmVudCI6IiIsInJlbGVhc2VfY2hhbm5lbCI6InN0YWJsZSIsImNsaWVudF9idWlsZF9udW1iZXIiOjI4NzE5OSwiY2xpZW50X2V2ZW50X3NvdXJjZSI6bnVsbH0=",
     }
+    if token:
+        headers["Authorization"] = token
     return headers
+
+# ---------------- TOKEN AUTH ----------------
+def _mask_token(token: str) -> str:
+    """Return a safe-to-log fingerprint of a token (never the token itself)."""
+    token = (token or "").strip()
+    if len(token) <= 12:
+        return "****"
+    return f"{token[:6]}...{token[-4:]}"
+
+def load_tokens():
+    """Populate the global token pool from env, config, and the tokens file.
+
+    Sources (all merged, de-duplicated):
+      - DISCORD_TOKEN / DISCORD_TOKENS environment variables (comma separated)
+      - config["token"]
+      - the tokens file (one token per line, '#' comments allowed)
+    """
+    global token_pool
+    token_pool = TokenPool()
+
+    if not config.get("use_token"):
+        return
+
+    # Environment variables take precedence and are the safest place for secrets.
+    for env_name in ("DISCORD_TOKEN", "DISCORD_TOKENS"):
+        raw = os.environ.get(env_name, "")
+        for part in raw.split(","):
+            token_pool.add(part)
+
+    # Single token from config.
+    token_pool.add(config.get("token", ""))
+
+    # Optional file with many tokens.
+    tokens_path = BASE_DIR / config.get("tokens_path", "tokens.txt")
+    if tokens_path.exists():
+        try:
+            with open(tokens_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    line = line.strip()
+                    if line and not line.startswith("#"):
+                        token_pool.add(line)
+        except Exception as e:
+            logger.error(f"Failed to load tokens file: {e}")
+
+    count = len(token_pool)
+    if count:
+        logger.info(f"Loaded {count} Discord token(s) for authenticated checks")
+    else:
+        logger.warning("use_token is enabled but no tokens were found. Falling back to the unauthenticated endpoint.")
+
+def validate_token(token: str) -> Optional[Dict[str, Any]]:
+    """Return the account payload if the token is valid, else None."""
+    try:
+        resp = requests.get(ME_ENDPOINT, headers=get_headers(token), proxies=get_proxy(), timeout=12)
+        if resp.status_code == 200:
+            return resp.json()
+        if resp.status_code == 401:
+            return None
+        # Rate limited or transient error: don't discard the token over it.
+        logger.debug(f"Token validation returned HTTP {resp.status_code}; keeping token.")
+        return {"_unverified": True}
+    except Exception as e:
+        logger.debug(f"Token validation request failed: {e}")
+        return {"_unverified": True}
+
+def validate_all_tokens():
+    """Check every token in the pool and drop the ones Discord rejects."""
+    if not config.get("validate_tokens"):
+        return
+    tokens = token_pool.tokens
+    if not tokens:
+        return
+    logger.info(f"Validating {len(tokens)} token(s)...")
+    valid = 0
+    for token in tokens:
+        info = validate_token(token)
+        if info is None:
+            logger.warning(f"Token {_mask_token(token)} is invalid — removing from pool")
+            token_pool.invalidate(token)
+        else:
+            valid += 1
+            who = info.get("username") if isinstance(info, dict) else None
+            if who:
+                logger.info(f"Token {_mask_token(token)} OK (account: {who})")
+    if valid == 0 and tokens:
+        logger.warning("No valid tokens remain. Checks will use the unauthenticated endpoint.")
+
+def using_tokens() -> bool:
+    return bool(config.get("use_token")) and len(token_pool) > 0
 
 # ---------------- WORDLIST & KNOWN ----------------
 def load_wordlist():
@@ -233,9 +415,10 @@ def load_known():
 def save_known(username: str):
     if config.get("resume_checks"):
         try:
-            with open(KNOWN_FILE, "a", encoding="utf-8") as f:
-                f.write(username.lower() + "\n")
-            known_usernames.add(username.lower())
+            with file_lock:
+                with open(KNOWN_FILE, "a", encoding="utf-8") as f:
+                    f.write(username.lower() + "\n")
+                known_usernames.add(username.lower())
         except Exception as e:
             logger.debug(f"Failed to save known: {e}")
 
@@ -318,7 +501,7 @@ def generate_patterned(length: int) -> str:
         "{word}.{num}",
         "{word}_{num}",
         "{word}{let}{num}",
-        "{word}.{word}",
+        "{word}.{word2}",
     ]
     pattern = random.choice(patterns)
 
@@ -365,11 +548,24 @@ def generate_usernames(count: int, min_len: int = 3, max_len: int = 6,
     return list(usernames)
 
 # ---------------- DISCORD CHECK ----------------
+def _retry_after_seconds(resp: "requests.Response", default: float = 1.5) -> float:
+    """Extract the rate-limit backoff (seconds) from a 429 response."""
+    try:
+        return float(resp.json().get("retry_after", default))
+    except Exception:
+        pass
+    header = resp.headers.get("Retry-After") or resp.headers.get("X-RateLimit-Reset-After")
+    try:
+        return float(header)
+    except (TypeError, ValueError):
+        return default
+
 def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
-    global stats
+    """Check a single username. Counting is done by save_result, not here, so
+    that every outcome is tallied exactly once. Only the transient rate-limit
+    counter is bumped here (under a lock) because retries happen in-flight."""
 
     if config.get("validate_usernames") and not is_valid_username(username):
-        stats["invalid"] += 1
         return {
             "username": username,
             "available": False,
@@ -378,13 +574,15 @@ def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
             "taken": True,
         }
 
-    headers = get_headers()
+    token = token_pool.get() if using_tokens() else None
+    endpoint = AUTHED_ENDPOINT if token else UNAUTHED_ENDPOINT
+    headers = get_headers(token)
     proxy = get_proxy()
     payload = {"username": username}
 
     try:
         resp = requests.post(
-            DISCORD_ENDPOINT,
+            endpoint,
             json=payload,
             headers=headers,
             proxies=proxy,
@@ -398,31 +596,46 @@ def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
             taken = data.get("taken", True)
             available = not taken
 
-            result = {
+            return {
                 "username": username,
                 "available": available,
                 "status": "available" if available else "taken",
                 "message": "Available!" if available else "Taken",
                 "taken": taken,
+                "authed": bool(token),
                 "raw": data,
             }
-            return result
+
+        elif status == 401 and token:
+            # Token was rejected. Drop it and retry (with the next token, or
+            # unauthenticated if the pool is now empty).
+            logger.warning(f"Token {_mask_token(token)} rejected (401) — removing from pool")
+            token_pool.invalidate(token)
+            if attempt < config.get("max_retries", 3):
+                return check_username(username, attempt + 1)
+            return {
+                "username": username, "available": False, "status": "error",
+                "message": "All tokens rejected (401)", "taken": True,
+            }
 
         elif status == 429:
-            stats["rate_limits"] += 1
-            retry_after = 1.5
-            try:
-                retry_after = float(resp.json().get("retry_after", 1.5))
-            except Exception:
-                pass
+            with stats_lock:
+                stats["rate_limits"] += 1
+            retry_after = _retry_after_seconds(resp)
+            if token:
+                # Park this token so other threads pick a different one.
+                token_pool.cooldown(token, retry_after)
             if attempt < config.get("max_retries", 3):
-                time.sleep(retry_after + random.uniform(0.3, 0.8))
+                # With more than one token available we can retry immediately on
+                # a fresh token; otherwise wait out the backoff.
+                if not (token and len(token_pool) > 1):
+                    time.sleep(retry_after + random.uniform(0.3, 0.8))
                 return check_username(username, attempt + 1)
             return {
                 "username": username,
                 "available": False,
                 "status": "rate_limited",
-                "message": f"Rate limited after retries",
+                "message": "Rate limited after retries",
                 "taken": True,
             }
 
@@ -431,7 +644,6 @@ def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
                 msg = resp.json().get("message", "Invalid username")
             except Exception:
                 msg = resp.text[:120]
-            stats["invalid"] += 1
             return {
                 "username": username,
                 "available": False,
@@ -445,12 +657,11 @@ def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
                 "username": username,
                 "available": False,
                 "status": "blocked",
-                "message": f"Access blocked (status {status}) - try proxies or residential IP",
+                "message": f"Access blocked (status {status}) - try a token, proxies, or a residential IP",
                 "taken": True,
             }
 
         else:
-            stats["errors"] += 1
             return {
                 "username": username,
                 "available": False,
@@ -464,29 +675,44 @@ def check_username(username: str, attempt: int = 0) -> Dict[str, Any]:
     except requests.exceptions.ConnectionError:
         return {"username": username, "available": False, "status": "connection", "message": "Connection error", "taken": True}
     except Exception as e:
-        stats["errors"] += 1
         return {"username": username, "available": False, "status": "error", "message": str(e)[:80], "taken": True}
 
 # ---------------- RESULTS & SAVING ----------------
 def save_result(result: Dict[str, Any]):
+    """Persist a single result and tally it exactly once.
+
+    This is the one place stats counters (other than the transient rate-limit
+    counter) are updated, so each outcome is counted a single time. Safe to call
+    from worker threads: file writes and stats mutations are lock-protected.
+    """
     username = result["username"]
+    status = result.get("status", "taken")
     save_known(username)
 
     if result.get("available"):
         if config.get("save_available", True):
-            with open(AVAILABLE_FILE, "a", encoding="utf-8") as f:
-                f.write(f"{username}\n")
-        stats["available"] += 1
+            with file_lock:
+                with open(AVAILABLE_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"{username}\n")
         if config.get("notify_on_available") and config.get("webhook_url"):
             send_webhook(result)
-    else:
+    elif status == "taken":
         if config.get("save_taken", False):
-            with open(TAKEN_FILE, "a", encoding="utf-8") as f:
-                f.write(f"{username}\n")
-        if result.get("status") != "available":
-            stats["taken"] += 1
+            with file_lock:
+                with open(TAKEN_FILE, "a", encoding="utf-8") as f:
+                    f.write(f"{username}\n")
 
-    stats["total_checked"] += 1
+    with stats_lock:
+        stats["total_checked"] += 1
+        if result.get("available"):
+            stats["available"] += 1
+        elif status == "taken":
+            stats["taken"] += 1
+        elif status == "invalid":
+            stats["invalid"] += 1
+        else:
+            # rate_limited / blocked / timeout / connection / error
+            stats["errors"] += 1
 
 def send_webhook(result: Dict[str, Any]):
     webhook = config.get("webhook_url")
@@ -543,10 +769,25 @@ def export_results(results: List[Dict[str, Any]], format: str = "txt"):
     console.print(f"[green]Results exported to {base}*[/green]")
 
 # ---------------- CHECKING LOGIC ----------------
+def _check_and_throttle(username: str) -> Dict[str, Any]:
+    """Worker task: check one username, then self-throttle.
+
+    The delay lives inside the worker (not the collection loop) so each thread
+    paces its own request stream. With N threads and a delay D, throughput is
+    roughly N/D checks per second instead of the pool being serialized behind a
+    single sleep in the main thread. When tokens are in play you can safely set
+    much smaller delays because the limits are per-account, not per-IP.
+    """
+    result = check_username(username)
+    min_d = config.get("min_delay", 0.0) or 0.0
+    max_d = config.get("max_delay", 0.0) or 0.0
+    if max_d > 0:
+        lo, hi = (min_d, max_d) if max_d >= min_d else (max_d, min_d)
+        time.sleep(random.uniform(max(0.0, lo), hi))
+    return result
+
 def check_batch(usernames: List[str], max_workers: int = 5) -> List[Dict[str, Any]]:
     results = []
-    min_d = config.get("min_delay", 0.8)
-    max_d = config.get("max_delay", 1.5)
 
     with Progress(
         SpinnerColumn(),
@@ -559,7 +800,7 @@ def check_batch(usernames: List[str], max_workers: int = 5) -> List[Dict[str, An
         task = progress.add_task("[cyan]Checking usernames...", total=len(usernames))
 
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            future_to_name = {executor.submit(check_username, name): name for name in usernames}
+            future_to_name = {executor.submit(_check_and_throttle, name): name for name in usernames}
 
             for future in as_completed(future_to_name):
                 name = future_to_name[future]
@@ -574,12 +815,11 @@ def check_batch(usernames: List[str], max_workers: int = 5) -> List[Dict[str, An
                         color = "red" if res.get("status") == "taken" else "yellow"
                         rprint(f"[{color}]✗ {res.get('status', 'taken').upper()}[/{color}]  {res['username']} - {res.get('message', '')[:40]}")
 
-                    if min_d > 0:
-                        time.sleep(random.uniform(min_d, max_d))
-
                 except Exception as e:
                     logger.error(f"Error checking {name}: {e}")
-                    stats["errors"] += 1
+                    with stats_lock:
+                        stats["errors"] += 1
+                        stats["total_checked"] += 1
 
                 progress.update(task, advance=1)
 
@@ -599,10 +839,12 @@ def print_stats(results: List[Dict[str, Any]] = None):
 
     table.add_row("Total Checked", str(total))
     table.add_row("Available", f"[bold green]{avail}[/bold green]")
-    table.add_row("Taken / Invalid", str(stats.get("taken", 0) + stats.get("invalid", 0)))
+    table.add_row("Taken", str(stats.get("taken", 0)))
+    table.add_row("Invalid", str(stats.get("invalid", 0)))
     table.add_row("Rate Limits Hit", str(stats.get("rate_limits", 0)))
     table.add_row("Errors", str(stats.get("errors", 0)))
     table.add_row("Success Rate", f"{rate:.1f}%")
+    table.add_row("Auth Mode", "Token" if using_tokens() else "Unauthenticated")
 
     if stats["start_time"] and stats["end_time"]:
         duration = (stats["end_time"] - stats["start_time"]).total_seconds()
@@ -731,6 +973,14 @@ def edit_settings():
     for k, v in config.items():
         console.print(f"[cyan]{k}[/cyan]: {v}")
 
+    # Token status summary
+    if using_tokens():
+        console.print(f"[green]Tokens loaded: {len(token_pool)} (authenticated checks active)[/green]")
+    elif config.get("use_token"):
+        console.print("[yellow]use_token is on but no valid tokens are loaded.[/yellow]")
+    else:
+        console.print("[dim]Token auth is off. Enable it for much higher rate limits.[/dim]")
+
     if Confirm.ask("Edit key values?", default=False):
         new_threads = IntPrompt.ask("Threads", default=config["threads"])
         new_min = float(Prompt.ask("Min delay (seconds)", default=str(config["min_delay"])))
@@ -749,6 +999,44 @@ def edit_settings():
         })
         save_config()
         console.print("[green]Config updated and saved![/green]")
+
+    if Confirm.ask("Configure Discord token authentication?", default=False):
+        configure_tokens()
+
+def configure_tokens():
+    """Interactive token setup: toggle auth, paste a token, reload, validate."""
+    console.print(Panel.fit(
+        "Adding a Discord token uses the authenticated availability endpoint,\n"
+        "which has far higher rate limits than the public one. You can supply\n"
+        "tokens three ways (all merged):\n"
+        "  • the [cyan]DISCORD_TOKEN[/cyan] env var (comma-separated for several)\n"
+        "  • [cyan]token:[/cyan] in config.yml\n"
+        "  • one token per line in [cyan]tokens.txt[/cyan]\n\n"
+        "[red]Tokens are account credentials — never share or commit them.[/red]",
+        title="Token Authentication", border_style="magenta"
+    ))
+
+    enable = Confirm.ask("Enable token authentication (use_token)?", default=config.get("use_token", False))
+    config["use_token"] = enable
+
+    if enable:
+        pasted = Prompt.ask("Paste a token to save into tokens.txt (blank to skip)", default="").strip()
+        if pasted:
+            try:
+                with open(TOKENS_FILE, "a", encoding="utf-8") as f:
+                    f.write(pasted + "\n")
+                console.print(f"[green]Saved token {_mask_token(pasted)} to tokens.txt[/green]")
+            except Exception as e:
+                console.print(f"[red]Could not write tokens.txt: {e}[/red]")
+
+    save_config()
+    load_tokens()
+    validate_all_tokens()
+
+    if using_tokens():
+        console.print(f"[green]Active: {len(token_pool)} token(s). Authenticated checks enabled.[/green]")
+    else:
+        console.print("[yellow]No usable tokens loaded — checks will stay unauthenticated.[/yellow]")
 
 def show_last_stats():
     if STATS_FILE.exists():
@@ -774,12 +1062,26 @@ def main():
     load_proxies()
     load_wordlist()
     load_known()
+    load_tokens()
+    validate_all_tokens()
+
+    if using_tokens():
+        auth_line = (
+            f"[green]Auth: {len(token_pool)} token(s)[/green] → "
+            f"authenticated endpoint (higher rate limits)"
+        )
+        endpoint = AUTHED_ENDPOINT
+    else:
+        auth_line = "[yellow]Auth: none[/yellow] → public unauthenticated endpoint (aggressive IP rate limits)"
+        endpoint = UNAUTHED_ENDPOINT
 
     console.print(Panel.fit(
         "[bold cyan]Discord Username Scraper[/bold cyan]\n"
-        "Random generation + Public unauthed API checks\n"
-        f"Endpoint: {DISCORD_ENDPOINT}\n\n"
-        "[yellow]Tip:[/yellow] Use residential proxies for best results. Keep threads low.",
+        "Random generation + username availability checks\n"
+        f"Endpoint: {endpoint}\n"
+        f"{auth_line}\n\n"
+        "[yellow]Tip:[/yellow] Add a Discord token (config.yml, tokens.txt, or DISCORD_TOKEN env)\n"
+        "to raise rate limits. Rotate several tokens for even more headroom.",
         border_style="bright_blue"
     ))
 
@@ -803,7 +1105,7 @@ def main():
             if not Confirm.ask("Continue anyway?", default=True):
                 break
 
-    console.print("[bold green]Session ended. Check results/ directory.[/green]")
+    console.print("[bold green]Session ended. Check results/ directory.[/bold green]")
 
 if __name__ == "__main__":
     main()
